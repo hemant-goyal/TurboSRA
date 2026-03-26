@@ -69,7 +69,7 @@ sudo apt install sra-toolkit aria2 pigz curl -y
 **2. Download TurboSRA**
 
 ```
-git clone [https://github.com/hemant-goyal/TurboSRA.git](https://github.com/hemant-goyal/TurboSRA.git)
+git clone https://github.com/hemant-goyal/TurboSRA.git
 cd TurboSRA
 chmod +x turbo_srav1.5.sh
 ```
