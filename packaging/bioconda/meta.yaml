@@ -1,0 +1,53 @@
+{% set name = "turbosra" %}
+{% set version = "2.0.0" %}
+
+package:
+  name: {{ name|lower }}
+  version: {{ version }}
+
+source:
+  url: https://pypi.org/packages/source/{{ name[0] }}/{{ name }}/{{ name }}-{{ version }}.tar.gz
+  # Update after publishing v2.0.0 to PyPI:
+  # sha256: REPLACE_WITH_PYPI_SDIST_SHA256
+
+build:
+  noarch: python
+  number: 0
+  entry_points:
+    - turbosra = turbosra.cli:app
+  script: {{ PYTHON }} -m pip install . -vv --no-deps --no-build-isolation
+
+requirements:
+  host:
+    - python >=3.10
+    - hatchling >=1.24
+    - pip
+  run:
+    - python >=3.10
+    - httpx >=0.27,<1.0
+    - rich >=13.7,<15.0
+    - typer >=0.12,<1.0
+  run_constrained:
+    - aria2 >=1.36
+    - sra-tools >=2.11.2
+    - pigz >=2.6
+
+test:
+  imports:
+    - turbosra
+  commands:
+    - turbosra --version
+    - turbosra databases
+    - turbosra doctor
+
+about:
+  home: https://github.com/hemant-goyal/TurboSRA
+  license: MIT
+  license_family: MIT
+  license_file: LICENSE
+  summary: Fast, integrity-verified CLI to resolve, audit, and download data from SRA, ENA, GEO, NCBI Datasets, UniProt, PDB, AlphaFold, PRIDE, and Zenodo.
+  dev_url: https://github.com/hemant-goyal/TurboSRA
+
+extra:
+  recipe-maintainers:
+    - hemant-goyal
