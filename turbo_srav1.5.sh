@@ -1,7 +1,10 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
 # ==============================================================================
-# TurboSRA v1.4: Smart ENA/NCBI Routing (Mac/Linux Compatible)
+# TurboSRA v1.5 (Legacy Bash Utility — patched for safety & HTTPS)
+# TIP: For multi-database downloads, MD5 verification, Phred auditing, resume,
+# and nf-core samplesheets, use the new v2.0 CLI: `turbosra fetch <ID>`
 # ==============================================================================
 
 # --- Colors ---
@@ -12,124 +15,193 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 # --- OS Detection for CPU Threads ---
-if [[ "$OSTYPE" == "darwin"* ]]; then
+if [[ "${OSTYPE:-}" == "darwin"* ]]; then
     THREADS=$(sysctl -n hw.logicalcpu)
 else
     THREADS=$(nproc)
 fi
 
-# --- Variables ---
+# --- Defaults ---
+INPUT_FILE=""
 OUTPUT_DIR="."
 KEEP_SRA=false
 COMPRESS=false
-MODE="FULL" 
+MODE="FULL"
+CONNECTIONS=8
 
 # --- Helper Functions ---
-print_info() { echo -e "${BLUE}[INFO]${NC} $1"; }
+print_info()    { echo -e "${BLUE}[INFO]${NC} $1"; }
 print_success() { echo -e "${GREEN}[SUCCESS]${NC} $1"; }
-print_error() { echo -e "${RED}[ERROR]${NC} $1"; }
-print_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+print_error()   { echo -e "${RED}[ERROR]${NC} $1" >&2; }
+print_warn()    { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
+
+usage() {
+    cat <<EOF
+Usage: $0 -i list.txt [-o dir] [-t threads] [-x connections] [-c] [-k] [-l]
+
+Options:
+  -i FILE   (Required) Text file containing one SRA/ENA accession per line
+  -o DIR    Output directory (default: .)
+  -t NUM    CPU threads for fasterq-dump and pigz (default: auto-detected: ${THREADS})
+  -x NUM    Max aria2c connections per file (default: ${CONNECTIONS})
+  -c        Compress output FASTQ files (.fastq.gz) using pigz/gzip
+  -k        Keep intermediate .sra archive files after conversion
+  -l        Allow LITE mode (.sralite simplified quality scores)
+  -h        Show this help message and exit
+EOF
+}
 
 fetch_ena_url() {
-    local acc=$1
-    # Changed $1 to $2 to grab the actual URL column, and explicitly requested run_accession,sra_ftp
-    local url=$(curl -s "https://www.ebi.ac.uk/ena/portal/api/filereport?accession=${acc}&result=read_run&fields=run_accession,sra_ftp" | tail -n +2 | awk -F'\t' '{print $2}' | tr -d '\r')
-    if [[ ! -z "$url" ]]; then echo "http://$url"; fi
+    local acc="$1"
+    local url
+    url=$(curl -fsSL "https://www.ebi.ac.uk/ena/portal/api/filereport?accession=${acc}&result=read_run&fields=run_accession,sra_ftp" \
+        | tail -n +2 \
+        | awk -F'\t' '{print $2}' \
+        | tr -d '\r' \
+        | head -n 1 || true)
+    if [[ -n "$url" ]]; then
+        url="${url#http://}"
+        url="${url#https://}"
+        url="${url#ftp://}"
+        echo "https://${url}"
+    fi
 }
 
 # --- Parse Arguments ---
-while getopts "i:o:t:kclh" opt; do
-    case $opt in
+while getopts "i:o:t:x:kclh" opt; do
+    case "$opt" in
         i) INPUT_FILE="$OPTARG" ;;
         o) OUTPUT_DIR="$OPTARG" ;;
         t) THREADS="$OPTARG" ;;
+        x) CONNECTIONS="$OPTARG" ;;
         k) KEEP_SRA=true ;;
         c) COMPRESS=true ;;
-        l) MODE="LITE" ;; 
-        h) echo "Usage: $0 -i list.txt [-o dir] [-t threads] [-c compress] [-l (allow lite)]"; exit 0 ;;
-        *) exit 1 ;;
+        l) MODE="LITE" ;;
+        h) usage; exit 0 ;;
+        *) usage; exit 1 ;;
     esac
 done
 
+if [[ -z "$INPUT_FILE" ]]; then
+    print_error "Missing required -i INPUT_FILE argument."
+    usage
+    exit 1
+fi
+
+if [[ ! -f "$INPUT_FILE" ]]; then
+    print_error "Input file not found: $INPUT_FILE"
+    exit 1
+fi
+
 # --- Dependencies Check ---
-command -v srapath >/dev/null 2>&1 || { print_error "srapath not found."; exit 1; }
 command -v aria2c >/dev/null 2>&1 || { print_error "aria2c not found."; exit 1; }
 command -v fasterq-dump >/dev/null 2>&1 || { print_error "fasterq-dump not found."; exit 1; }
 command -v curl >/dev/null 2>&1 || { print_error "curl not found."; exit 1; }
+if [[ "$MODE" == "LITE" ]]; then
+    command -v srapath >/dev/null 2>&1 || { print_error "srapath not found (required for -l)."; exit 1; }
+fi
 
-if [ "$COMPRESS" = true ]; then
+USE_PIGZ=false
+if [[ "$COMPRESS" == true ]]; then
     if command -v pigz >/dev/null 2>&1; then
-        ZIPPER="pigz -p $THREADS"
-        print_info "Compression: pigz (Multi-threaded on $THREADS cores)"
+        USE_PIGZ=true
+        print_info "Compression: pigz (multi-threaded on ${THREADS} cores)"
     else
-        ZIPPER="gzip"
-        print_info "Compression: gzip (Single-threaded)"
+        print_warn "pigz not found; falling back to single-threaded gzip."
     fi
 fi
 
 mkdir -p "$OUTPUT_DIR"
 
 # --- Main Loop ---
-while read -r accession; do
-    accession=$(echo "$accession" | tr -d '\r')
-    [ -z "$accession" ] && continue
+while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    accession=$(echo "$raw_line" | tr -d '\r' | awk '{print $1}')
+    [[ -z "$accession" || "$accession" == \#* ]] && continue
 
-    print_info "Processing $accession in [$MODE] mode..."
+    print_info "Processing ${accession} in [${MODE}] mode..."
     URL=""
 
     # --- PHASE 1: SMART ROUTING ---
     if [[ "$MODE" == "FULL" ]]; then
-        print_info "Querying ENA (Europe) to guarantee original quality scores..."
+        print_info "Querying ENA (HTTPS) for ${accession}..."
         URL=$(fetch_ena_url "$accession")
-        
-        if [[ ! -z "$URL" ]]; then
+
+        if [[ -n "$URL" ]]; then
             print_success "Resolved via ENA."
-        else
-            print_warn "Not found in ENA. Falling back to NCBI..."
-            URL=$(srapath "$accession" 2>/dev/null)
-            # Filter out internal AWS cluster links
-            if [[ "$URL" == *"sra-download-internal"* ]]; then URL=""; fi
+        elif command -v srapath >/dev/null 2>&1; then
+            print_warn "Not found in ENA. Falling back to NCBI srapath..."
+            URL=$(srapath "$accession" 2>/dev/null | head -n 1 || true)
+            if [[ "$URL" == *"sra-download-internal"* ]]; then
+                URL=""
+            elif [[ "$URL" == *".sralite"* ]]; then
+                print_error "NCBI returned .sralite for ${accession}; refusing under FULL mode (pass -l to allow)."
+                URL=""
+            fi
         fi
     else
         print_info "Querying NCBI for fastest available format (Lite allowed)..."
-        URL=$(srapath "$accession" 2>/dev/null)
-        if [[ "$URL" == *"sra-download-internal"* ]]; then 
-            URL=$(fetch_ena_url "$accession") 
+        URL=$(srapath "$accession" 2>/dev/null | head -n 1 || true)
+        if [[ -z "$URL" || "$URL" == *"sra-download-internal"* ]]; then
+            URL=$(fetch_ena_url "$accession")
         fi
     fi
 
-    if [ -z "$URL" ]; then
-        print_error "Could not resolve a valid URL for $accession. Skipping."
+    if [[ -z "$URL" ]]; then
+        print_error "Could not resolve a valid URL for ${accession}. Skipping."
         continue
     fi
 
     # --- PHASE 2: DOWNLOAD ---
-    print_info "Downloading..."
-    aria2c -x 16 -s 16 --min-split-size=1M -d "$OUTPUT_DIR" -o "$accession.sra" "$URL"
-
-    if [ $? -ne 0 ]; then
-        print_error "Download failed."
+    SRA_FILE="${OUTPUT_DIR}/${accession}.sra"
+    print_info "Downloading (${CONNECTIONS} connections, resume enabled)..."
+    if ! aria2c -c -x "$CONNECTIONS" -s "$CONNECTIONS" --min-split-size=1M \
+        --retry-wait=2 --max-tries=5 \
+        -d "$OUTPUT_DIR" -o "${accession}.sra" "$URL"; then
+        print_error "Download failed for ${accession}."
         continue
     fi
 
     # --- PHASE 3: CONVERT ---
-    SRA_FILE="$OUTPUT_DIR/$accession.sra"
-    if [ -f "$SRA_FILE" ]; then
-        print_info "Converting $accession..."
-        fasterq-dump "$SRA_FILE" -O "$OUTPUT_DIR" --split-files --threads "$THREADS" --progress
-        
-        # --- PHASE 4: COMPRESS ---
-        if [ "$COMPRESS" = true ]; then
-            print_info "Compressing..."
-            find "$OUTPUT_DIR" -name "${accession}*.fastq" -print0 | xargs -0 -P "$THREADS" -I {} $ZIPPER {}
-        fi
-
-        # --- PHASE 5: CLEANUP ---
-        if [ "$KEEP_SRA" = false ]; then
-            rm "$SRA_FILE"
-            print_info "Removed intermediate .sra file."
-        fi
-        print_success "$accession Complete."
+    if [[ ! -s "$SRA_FILE" ]]; then
+        print_error "Downloaded file is missing or empty: ${SRA_FILE}"
+        continue
     fi
+
+    print_info "Converting ${accession}..."
+    if ! fasterq-dump "$SRA_FILE" -O "$OUTPUT_DIR" --split-files --threads "$THREADS" --progress; then
+        print_error "fasterq-dump failed for ${accession}; keeping ${SRA_FILE} so nothing is lost."
+        continue
+    fi
+
+    # --- PHASE 4: COMPRESS (sequential per file to avoid N^2 thread oversubscription) ---
+    if [[ "$COMPRESS" == true ]]; then
+        print_info "Compressing FASTQ files..."
+        comp_ok=true
+        shopt -s nullglob
+        fq_files=("${OUTPUT_DIR}/${accession}"*.fastq)
+        shopt -u nullglob
+        if [[ ${#fq_files[@]} -eq 0 ]]; then
+            print_error "No FASTQ files produced for ${accession}; keeping ${SRA_FILE}."
+            continue
+        fi
+        for fq in "${fq_files[@]}"; do
+            if [[ "$USE_PIGZ" == true ]]; then
+                pigz -f -p "$THREADS" "$fq" || comp_ok=false
+            else
+                gzip -f "$fq" || comp_ok=false
+            fi
+        done
+        if [[ "$comp_ok" != true ]]; then
+            print_error "Compression failed for ${accession}; keeping ${SRA_FILE}."
+            continue
+        fi
+    fi
+
+    # --- PHASE 5: CLEANUP ---
+    if [[ "$KEEP_SRA" == false ]]; then
+        rm -f "$SRA_FILE"
+        print_info "Removed intermediate .sra file."
+    fi
+    print_success "${accession} Complete."
 
 done < "$INPUT_FILE"
